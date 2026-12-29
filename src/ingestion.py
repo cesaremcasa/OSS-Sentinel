@@ -228,10 +228,31 @@ class IngestionEngine:
             return
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filepath = self.output_dir / f"ingest_{source_name}_{timestamp}.json"
-        with open(filepath, "w") as output_file:
+        source_text = str(source_name)
+        if "\x00" in source_text:
+            raise ValueError("source_name contains a NUL byte")
+
+        # Keep repository separators out of the filename while preserving the
+        # historical owner_repo naming used by run().
+        safe_source = source_text.replace("\\", "_").replace("/", "_")
+        filename = f"ingest_{safe_source}_{timestamp}.json"
+        if os.path.basename(filename) != filename:
+            raise ValueError("unsafe raw output filename")
+
+        # CodeQL py/path-injection recognizes os.path.realpath followed by
+        # a simple startswith barrier in the same scope as the open() sink.
+        base_path = os.path.realpath(os.fspath(self.output_dir))
+        fullpath = os.path.realpath(os.path.join(base_path, filename))
+        if not fullpath.startswith(base_path):
+            raise ValueError("refusing to write raw data outside the output directory")
+        allowed_prefix = base_path if base_path.endswith(os.sep) else base_path + os.sep
+        if fullpath != base_path and not fullpath.startswith(allowed_prefix):
+            raise ValueError("refusing to write raw data outside the output directory")
+        if os.path.dirname(fullpath) != base_path:
+            raise ValueError("refusing to write raw data outside the output directory")
+        with open(fullpath, "w") as output_file:
             json.dump(data, output_file, indent=4)
-        logger.info("Salvo: %s", filepath)
+        logger.info("Salvo: %s", fullpath)
 
     def run(self):
         """Run ingestion for all configured targets."""

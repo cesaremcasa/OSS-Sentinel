@@ -82,7 +82,95 @@ def test_ingestion_writes_fixture_without_network(monkeypatch, tmp_path):
 
     outputs = list((tmp_path / "raw").glob("ingest_*.json"))
     assert len(outputs) == 1
+    assert outputs[0].name.startswith("ingest_fixture_demo_")
+    assert outputs[0].parent == (tmp_path / "raw")
     assert len(json.loads(outputs[0].read_text())) == 2
+
+
+def test_save_raw_data_rejects_path_escape(tmp_path):
+    raw_dir = tmp_path / "raw"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    config = tmp_path / "settings.yaml"
+    config.write_text("github: {}\nparameters: {}\n")
+    engine = IngestionEngine(output_dir=raw_dir, config_path=config)
+    payload = {"total_count": 1, "items": [{"id": 1}]}
+
+    engine.save_raw_data(payload, "fixture_demo")
+    written = list(raw_dir.glob("ingest_fixture_demo_*.json"))
+    assert len(written) == 1
+    assert written[0].resolve().parent == raw_dir.resolve()
+
+    engine.save_raw_data(payload, "../outside/pwned")
+    escaped = list(outside.glob("*.json")) + list(tmp_path.glob("ingest_*pwned*.json"))
+    assert escaped == []
+    confined = list(raw_dir.glob("ingest_*pwned*.json"))
+    assert len(confined) == 1
+    assert confined[0].resolve().parent == raw_dir.resolve()
+
+    engine.save_raw_data(payload, str(outside / "abs_pwned"))
+    assert list(outside.glob("*abs_pwned*")) == []
+    abs_written = [path for path in raw_dir.glob("ingest_*.json") if "abs_pwned" in path.name]
+    assert len(abs_written) == 1
+    assert abs_written[0].resolve().parent == raw_dir.resolve()
+
+    engine.save_raw_data(payload, r"..\..\outside\win_pwned")
+    assert list(outside.glob("*win_pwned*")) == []
+    win_written = [path for path in raw_dir.glob("ingest_*.json") if "win_pwned" in path.name]
+    assert len(win_written) == 1
+    assert win_written[0].resolve().parent == raw_dir.resolve()
+
+
+def test_save_raw_data_rejects_symlink_escape(monkeypatch, tmp_path):
+    raw_dir = tmp_path / "raw"
+    outside = tmp_path / "outside"
+    raw_dir.mkdir()
+    outside.mkdir()
+    target = outside / "escaped.json"
+    target.write_text("original")
+    config = tmp_path / "settings.yaml"
+    config.write_text("github: {}\nparameters: {}\n")
+    engine = IngestionEngine(output_dir=raw_dir, config_path=config)
+
+    timestamp = "20260101_000000"
+    link = raw_dir / f"ingest_symlink_demo_{timestamp}.json"
+    link.symlink_to(target)
+
+    class FrozenDateTime:
+        @staticmethod
+        def now():
+            from datetime import datetime as real_datetime
+
+            return real_datetime(2026, 1, 1, 0, 0, 0)
+
+    monkeypatch.setattr("src.ingestion.datetime", FrozenDateTime)
+    with pytest.raises(ValueError, match="outside the output directory"):
+        engine.save_raw_data({"items": [{"id": 1}]}, "symlink_demo")
+
+    assert target.read_text() == "original"
+
+
+def test_ingestion_run_confines_malicious_config_target(monkeypatch, tmp_path):
+    raw_dir = tmp_path / "raw"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    config = tmp_path / "settings.yaml"
+    config.write_text(
+        "github:\n  targets: ['repo:../../outside/pwned is:issue']\n"
+        "parameters:\n  days_back: 1\n  max_results: 1\n"
+    )
+    engine = IngestionEngine(output_dir=raw_dir, config_path=config)
+    monkeypatch.setattr(engine, "fetch_github_issues", lambda **_: json.loads(FIXTURE.read_text()))
+
+    engine.run()
+
+    assert list(outside.glob("*.json")) == []
+    outputs = list(raw_dir.glob("ingest_*.json"))
+    assert len(outputs) == 1
+    assert outputs[0].resolve().parent == raw_dir.resolve()
+    assert "/" not in outputs[0].name
+    assert "\\" not in outputs[0].name
+    assert outputs[0].name.startswith("ingest_")
 
 
 def test_processing_and_enrichment_io(tmp_path):
