@@ -228,10 +228,60 @@ class IngestionEngine:
             return
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filepath = self.output_dir / f"ingest_{source_name}_{timestamp}.json"
-        with open(filepath, "w") as output_file:
-            json.dump(data, output_file, indent=4)
-        logger.info("Salvo: %s", filepath)
+        source_text = str(source_name)
+        if "\x00" in source_text:
+            raise ValueError("source_name contains a NUL byte")
+
+        # Keep repository separators out of the filename while preserving the
+        # historical owner_repo naming used by run().
+        safe_source = source_text.replace("\\", "_").replace("/", "_")
+        filename = f"ingest_{safe_source}_{timestamp}.json"
+        if os.path.basename(filename) != filename:
+            raise ValueError("unsafe raw output filename")
+
+        # CodeQL py/path-injection recognizes os.path.realpath followed by
+        # a simple startswith barrier in the same scope as the open() sink.
+        base_path = os.path.realpath(os.fspath(self.output_dir))
+        fullpath = os.path.realpath(os.path.join(base_path, filename))
+        if not fullpath.startswith(base_path):
+            raise ValueError("refusing to write raw data outside the output directory")
+        allowed_prefix = base_path if base_path.endswith(os.sep) else base_path + os.sep
+        if fullpath != base_path and not fullpath.startswith(allowed_prefix):
+            raise ValueError("refusing to write raw data outside the output directory")
+        if os.path.dirname(fullpath) != base_path:
+            raise ValueError("refusing to write raw data outside the output directory")
+
+        # Write a new inode in the same directory, then replace the destination
+        # name. rename() swaps the directory entry, so a pre-planted hard link
+        # cannot redirect this write onto an inode outside the output folder.
+        tmp_name = os.path.join(
+            base_path,
+            f".ingest_{os.getpid()}_{os.urandom(8).hex()}.tmp",
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_name, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w") as output_file:
+                fd = -1
+                json.dump(data, output_file, indent=4)
+            os.replace(tmp_name, fullpath)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        written = os.path.realpath(fullpath)
+        if written != base_path and not written.startswith(allowed_prefix):
+            raise ValueError("refusing to write raw data outside the output directory")
+        if os.path.dirname(written) != base_path:
+            raise ValueError("refusing to write raw data outside the output directory")
+        logger.info("Salvo: %s", fullpath)
 
     def run(self):
         """Run ingestion for all configured targets."""
