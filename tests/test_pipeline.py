@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -148,6 +149,41 @@ def test_save_raw_data_rejects_symlink_escape(monkeypatch, tmp_path):
         engine.save_raw_data({"items": [{"id": 1}]}, "symlink_demo")
 
     assert target.read_text() == "original"
+
+
+def test_save_raw_data_does_not_overwrite_hardlinked_outside_file(monkeypatch, tmp_path):
+    raw_dir = tmp_path / "raw"
+    outside = tmp_path / "outside"
+    raw_dir.mkdir()
+    outside.mkdir()
+    target = outside / "secret.json"
+    target.write_text("original-hardlink")
+    config = tmp_path / "settings.yaml"
+    config.write_text("github: {}\nparameters: {}\n")
+    engine = IngestionEngine(output_dir=raw_dir, config_path=config)
+
+    timestamp = "20260101_000000"
+    link = raw_dir / f"ingest_hardlink_demo_{timestamp}.json"
+    os.link(target, link)
+    assert target.stat().st_nlink == 2
+    assert link.stat().st_ino == target.stat().st_ino
+
+    class FrozenDateTime:
+        @staticmethod
+        def now():
+            from datetime import datetime as real_datetime
+
+            return real_datetime(2026, 1, 1, 0, 0, 0)
+
+    monkeypatch.setattr("src.ingestion.datetime", FrozenDateTime)
+    payload = {"items": [{"id": 7}]}
+    engine.save_raw_data(payload, "hardlink_demo")
+
+    assert target.read_text() == "original-hardlink"
+    assert link.exists()
+    assert link.stat().st_ino != target.stat().st_ino
+    assert json.loads(link.read_text()) == payload
+    assert link.resolve().parent == raw_dir.resolve()
 
 
 def test_ingestion_run_confines_malicious_config_target(monkeypatch, tmp_path):

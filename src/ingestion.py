@@ -250,8 +250,37 @@ class IngestionEngine:
             raise ValueError("refusing to write raw data outside the output directory")
         if os.path.dirname(fullpath) != base_path:
             raise ValueError("refusing to write raw data outside the output directory")
-        with open(fullpath, "w") as output_file:
-            json.dump(data, output_file, indent=4)
+
+        # Write a new inode in the same directory, then replace the destination
+        # name. rename() swaps the directory entry, so a pre-planted hard link
+        # cannot redirect this write onto an inode outside the output folder.
+        tmp_name = os.path.join(
+            base_path,
+            f".ingest_{os.getpid()}_{os.urandom(8).hex()}.tmp",
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_name, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w") as output_file:
+                fd = -1
+                json.dump(data, output_file, indent=4)
+            os.replace(tmp_name, fullpath)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        written = os.path.realpath(fullpath)
+        if written != base_path and not written.startswith(allowed_prefix):
+            raise ValueError("refusing to write raw data outside the output directory")
+        if os.path.dirname(written) != base_path:
+            raise ValueError("refusing to write raw data outside the output directory")
         logger.info("Salvo: %s", fullpath)
 
     def run(self):
